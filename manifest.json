@@ -1,0 +1,33 @@
+{
+  "id": "sql-lint",
+  "name": "SQL 安全与性能审查 (SQL Lint)",
+  "description": "离线静态审查 Oracle / PostgreSQL / MySQL / SQL Server / SQLite 的 SQL 安全性、索引性能隐患与建表规范，并生成审计报告",
+  "version": "0.1.0",
+  "apiVersion": "0.1.0",
+  "executable": "docklet-ext-sql-lint",
+  "commands": [
+    {
+      "id": "lint-sql",
+      "label": "SQL 安全与性能审查",
+      "description": "检查当前 SQL 是否存在无 WHERE 删改、全表扫描、索引失效、金额用浮点、缺主键建表等隐患（不会执行 SQL）",
+      "slot": "query",
+      "display": "tab",
+      "inputs": ["queryContext"],
+      "options": [
+        {
+          "key": "strictMode",
+          "label": "严格模式（额外提示 SELECT *、无上限排序与多 OR 条件）",
+          "type": "boolean",
+          "default": true
+        },
+        {
+          "key": "rawSql",
+          "label": "粘贴外部 SQL 脚本（留空则审查当前编辑器 SQL）",
+          "type": "text",
+          "default": ""
+        }
+      ]
+    }
+  ],
+  "settings": []
+}
