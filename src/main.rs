@@ -146,7 +146,9 @@ struct Finding {
     snippet: String,
 }
 
-fn tokenize(sql: &str, mysql_backslash: bool) -> Vec<Token> {
+fn tokenize(sql: &str, dialect: &str) -> Vec<Token> {
+    let mysql_backslash = dialect == "mysql";
+    let allow_brackets = dialect == "mssql" || dialect == "sqlite";
     let bytes = sql.as_bytes();
     let n = bytes.len();
     let mut i = 0;
@@ -172,6 +174,14 @@ fn tokenize(sql: &str, mysql_backslash: bool) -> Vec<Token> {
             }
             continue;
         }
+        // MySQL # line comment
+        if dialect == "mysql" && b == b'#' {
+            i += 1;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
         // Block comment /* ... */
         if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
             i += 2;
@@ -184,8 +194,46 @@ fn tokenize(sql: &str, mysql_backslash: bool) -> Vec<Token> {
             i = (i + 2).min(n);
             continue;
         }
+        // PostgreSQL $tag$...$tag$ dollar-quoted string
+        if dialect == "postgres" && b == b'$' {
+            let mut j = i + 1;
+            let valid_tag = if j < n && bytes[j] == b'$' {
+                true
+            } else if j < n && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+                j += 1;
+                while j < n && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                j < n && bytes[j] == b'$'
+            } else {
+                false
+            };
+            if valid_tag {
+                let start = i;
+                let start_line = line;
+                let delim = &bytes[i..=j];
+                let delim_len = delim.len();
+                i = j + 1;
+                let body_start = i;
+                let mut body_end = n;
+                while i < n {
+                    if i + delim_len <= n && &bytes[i..i + delim_len] == delim {
+                        body_end = i;
+                        i += delim_len;
+                        break;
+                    }
+                    if bytes[i] == b'\n' {
+                        line += 1;
+                    }
+                    i += 1;
+                }
+                let inner = sql[body_start..body_end].to_string();
+                out.push(Token { kind: TokKind::StringLit, text: inner, upper: String::new(), line: start_line, start, end: i });
+                continue;
+            }
+        }
         // Oracle q'[...]' quote
-        if (b == b'q' || b == b'Q') && i + 2 < n && bytes[i + 1] == b'\'' {
+        if (b == b'q' || b == b'Q') && i + 2 < n && bytes[i + 1] == b'\'' && bytes[i + 2].is_ascii() {
             let start = i;
             let start_line = line;
             let open = bytes[i + 2];
@@ -227,7 +275,11 @@ fn tokenize(sql: &str, mysql_backslash: bool) -> Vec<Token> {
                     line += 1;
                 }
                 if esc_bs && ch == b'\\' && i + 1 < n {
-                    i += 2;
+                    let esc = sql[i + 1..].chars().next().unwrap();
+                    if esc == '\n' {
+                        line += 1;
+                    }
+                    i += 1 + esc.len_utf8();
                     continue;
                 }
                 if ch == b'\'' {
@@ -247,8 +299,8 @@ fn tokenize(sql: &str, mysql_backslash: bool) -> Vec<Token> {
             out.push(Token { kind: TokKind::StringLit, text: inner, upper: String::new(), line: start_line, start, end: i });
             continue;
         }
-        // Quoted identifiers: "...", `...`, [...]
-        if b == b'"' || b == b'`' || b == b'[' {
+        // Quoted identifiers: "...", `...`, and [...] for MSSQL / SQLite
+        if b == b'"' || b == b'`' || (allow_brackets && b == b'[') {
             let start = i;
             let start_line = line;
             let close = if b == b'[' { b']' } else { b };
@@ -291,7 +343,7 @@ fn tokenize(sql: &str, mysql_backslash: bool) -> Vec<Token> {
             let start = i;
             while i < n {
                 let c = bytes[i];
-                if c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c == b'#' {
+                if c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || (c == b'#' && dialect != "mysql") {
                     i += 1;
                 } else if c >= 0x80 {
                     let ch = sql[i..].chars().next().unwrap();
@@ -310,15 +362,13 @@ fn tokenize(sql: &str, mysql_backslash: bool) -> Vec<Token> {
             i += 1;
             continue;
         }
-        // Two-char comparison operators
+        // Two-char comparison operators (byte-slice match avoids mid-UTF-8 panic)
         let start = i;
-        if i + 1 < n {
-            let pair = &sql[i..i + 2];
-            if matches!(pair, "<>" | "!=" | "<=" | ">=" | "||" | "::") {
-                out.push(Token { kind: TokKind::Symbol, text: pair.into(), upper: pair.into(), line, start, end: i + 2 });
-                i += 2;
-                continue;
-            }
+        if let Some(pair_bytes @ (b"<>" | b"!=" | b"<=" | b">=" | b"||" | b"::")) = bytes.get(i..i + 2) {
+            let pair = std::str::from_utf8(pair_bytes).unwrap();
+            out.push(Token { kind: TokKind::Symbol, text: pair.into(), upper: pair.into(), line, start, end: i + 2 });
+            i += 2;
+            continue;
         }
         let ch = sql[i..].chars().next().unwrap();
         let end = i + ch.len_utf8();
@@ -418,6 +468,16 @@ const INDEX_BREAKING_FUNCS: &[&str] = &[
     "TO_CHAR", "TO_DATE", "TO_NUMBER", "TO_TIMESTAMP", "CAST", "CONVERT", "DATE", "YEAR",
     "MONTH", "DAY", "DATE_TRUNC", "EXTRACT", "COALESCE", "NVL", "ISNULL", "IFNULL", "ABS",
     "ROUND", "FLOOR", "CEIL", "LENGTH", "LEN", "CHAR_LENGTH", "REPLACE", "CONCAT",
+];
+
+const CAST_TYPE_AND_CLAUSE_KWS: &[&str] = &[
+    "AS", "FROM", "WITH", "WITHOUT", "ZONE", "PRECISION", "VARYING", "CHARACTER",
+    "DATE", "TIMESTAMP", "TIMESTAMPTZ", "INT", "INTEGER", "TINYINT", "SMALLINT", "MEDIUMINT",
+    "BIGINT", "SIGNED", "UNSIGNED", "VARCHAR", "VARCHAR2", "NVARCHAR", "NVARCHAR2",
+    "NUMERIC", "DECIMAL", "NUMBER", "CHAR", "NCHAR", "TEXT", "CLOB", "TIME", "DATETIME",
+    "DATETIME2", "FLOAT", "DOUBLE", "REAL", "BOOLEAN", "BOOL", "BIT", "JSON", "JSONB", "UUID",
+    "YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND", "QUARTER", "WEEK", "EPOCH",
+    "NULL", "TRUE", "FALSE",
 ];
 
 const MONEY_COL_HINTS: &[&str] = &[
@@ -598,17 +658,42 @@ fn lint_statement(sql: &str, stmt: &[Token], stmt_idx: usize, dialect: &str, str
     let mut reported_in_limit = false;
     let mut reported_cross_join = false;
 
+    let mut select_stack: Vec<bool> = vec![false];
     for i in 0..stmt.len() {
         let t = &stmt[i];
+        if is_sym(t, "(") {
+            select_stack.push(false);
+        } else if is_sym(t, ")") {
+            if select_stack.len() > 1 {
+                select_stack.pop();
+            }
+        } else if t.kind == TokKind::Word {
+            if t.upper == "SELECT" {
+                *select_stack.last_mut().unwrap() = true;
+            } else if matches!(
+                t.upper.as_str(),
+                "FROM" | "INTO" | "WHERE" | "GROUP" | "HAVING" | "ORDER" | "LIMIT" | "FETCH" | "UNION" | "INTERSECT" | "EXCEPT" | "MINUS" | "SET" | "VALUES"
+            ) {
+                *select_stack.last_mut().unwrap() = false;
+            }
+        }
 
-        // 4a. SELECT * or SELECT alias.* (ignore COUNT(*))
-        if strict && !reported_select_star && is_sym(t, "*") {
+        // 4a. SELECT * or SELECT alias.* (including SELECT TOP N * / SELECT DISTINCT *, ignoring COUNT(*) and multiplication)
+        if strict && !reported_select_star && is_sym(t, "*") && *select_stack.last().unwrap() {
             let prev = i.checked_sub(1).and_then(|p| stmt.get(p));
-            let after_select_or_comma = prev.is_some_and(|p| {
-                is_word(p, "SELECT") || is_word(p, "DISTINCT") || is_sym(p, ",") || is_sym(p, ".")
-            });
-            let is_count_star = prev.is_some_and(|p| is_sym(p, "("));
-            if after_select_or_comma && !is_count_star {
+            let next = stmt.get(i + 1);
+            let is_qualified_star = prev.is_some_and(|p| is_sym(p, "."));
+            let is_unqualified_star = !prev.is_some_and(|p| is_sym(p, "("))
+                && next.is_none_or(|n| {
+                    is_sym(n, ",")
+                        || is_sym(n, ")")
+                        || (n.kind == TokKind::Word
+                            && matches!(
+                                n.upper.as_str(),
+                                "FROM" | "INTO" | "WHERE" | "GROUP" | "HAVING" | "ORDER" | "LIMIT" | "FETCH" | "UNION" | "INTERSECT" | "EXCEPT" | "MINUS"
+                            ))
+                });
+            if is_qualified_star || is_unqualified_star {
                 reported_select_star = true;
                 out.push(Finding {
                     rule: "SELECT_STAR",
@@ -758,19 +843,38 @@ fn lint_statement(sql: &str, stmt: &[Token], stmt_idx: usize, dialect: &str, str
                 or_count += 1;
             }
 
-            // Detect FUNC(col ...) = / > / < / LIKE / IN / BETWEEN
+            // Detect FUNC(col ...) = / > / < / LIKE / IN / NOT IN / NOT LIKE / BETWEEN (and RHS calls like 'a' = LOWER(col))
             if !reported_func_where
                 && t.kind == TokKind::Word
                 && INDEX_BREAKING_FUNCS.contains(&t.upper.as_str())
                 && where_toks.get(j + 1).is_some_and(|n| is_sym(n, "("))
             {
                 if let Some(close) = matching_paren(where_toks, j + 1) {
-                    let arg_has_ident = where_toks[j + 2..close].iter().any(|a| is_ident(a));
+                    let is_cast_like = matches!(t.upper.as_str(), "CAST" | "CONVERT" | "EXTRACT");
+                    let arg_has_ident = where_toks[j + 2..close].iter().any(|a| match a.kind {
+                        TokKind::QuotedIdent => true,
+                        TokKind::Word => {
+                            if is_cast_like {
+                                !CAST_TYPE_AND_CLAUSE_KWS.contains(&a.upper.as_str())
+                            } else {
+                                !matches!(a.upper.as_str(), "NULL" | "TRUE" | "FALSE")
+                            }
+                        }
+                        _ => false,
+                    });
                     let followed_by_cmp = where_toks.get(close + 1).is_some_and(|n| {
                         (n.kind == TokKind::Symbol && matches!(n.text.as_str(), "=" | "<>" | "!=" | "<" | ">" | "<=" | ">="))
                             || (n.kind == TokKind::Word && matches!(n.upper.as_str(), "IN" | "LIKE" | "ILIKE" | "BETWEEN"))
+                            || (is_word(n, "NOT")
+                                && where_toks
+                                    .get(close + 2)
+                                    .is_some_and(|n2| n2.kind == TokKind::Word && matches!(n2.upper.as_str(), "IN" | "LIKE" | "ILIKE" | "BETWEEN")))
                     });
-                    if arg_has_ident && followed_by_cmp {
+                    let preceded_by_cmp = j.checked_sub(1).and_then(|p| where_toks.get(p)).is_some_and(|p| {
+                        (p.kind == TokKind::Symbol && matches!(p.text.as_str(), "=" | "<>" | "!=" | "<" | ">" | "<=" | ">="))
+                            || (p.kind == TokKind::Word && matches!(p.upper.as_str(), "LIKE" | "ILIKE"))
+                    });
+                    if arg_has_ident && (followed_by_cmp || preceded_by_cmp) {
                         reported_func_where = true;
                         out.push(Finding {
                             rule: "FUNCTION_ON_COLUMN",
@@ -870,7 +974,7 @@ fn handle(req: Request) -> Response {
         .to_lowercase();
     let strict = req.options.get("strictMode").and_then(Value::as_bool).unwrap_or(true);
 
-    let tokens = tokenize(sql, dialect == "mysql");
+    let tokens = tokenize(sql, &dialect);
     let stmts = split_statements(&tokens);
     let mut findings = Vec::new();
     for (idx, stmt) in stmts.iter().enumerate() {
@@ -1001,7 +1105,7 @@ mod tests {
     use serde_json::json;
 
     fn lint_rules(sql: &str, dialect: &str, strict: bool) -> Vec<&'static str> {
-        let tokens = tokenize(sql, dialect == "mysql");
+        let tokens = tokenize(sql, dialect);
         let stmts = split_statements(&tokens);
         let mut findings = Vec::new();
         for (i, s) in stmts.iter().enumerate() {
@@ -1075,5 +1179,61 @@ mod tests {
         assert_eq!(resp.views.len(), 2);
         assert_eq!(resp.exports.len(), 1);
         assert!(resp.exports[0].content.contains("NO_WHERE_MUTATION"));
+    }
+
+    #[test]
+    fn handles_utf8_identifiers_and_backslash_escapes_without_panicking() {
+        let rules = lint_rules("SELECT * FROM dbo.用户表 WHERE COUNT(数量) > 0;", "mssql", true);
+        assert!(rules.contains(&"SELECT_STAR"));
+
+        // MySQL backslash before multi-byte UTF-8 char must not panic.
+        let mysql_rules = lint_rules(r"UPDATE files SET path = 'C:\文档\a.txt' WHERE id = 1;", "mysql", true);
+        assert!(mysql_rules.is_empty(), "unexpected findings: {mysql_rules:?}");
+
+        // Postgres E'...' escape with multi-byte char and Oracle q'...' with non-ASCII delimiter must not panic.
+        let pg_rules = lint_rules(r"SELECT E'\中' FROM t;", "postgres", true);
+        assert!(pg_rules.is_empty());
+        let ora_rules = lint_rules("SELECT q'中' FROM dual;", "oracle", true);
+        assert!(ora_rules.is_empty());
+    }
+
+    #[test]
+    fn dialect_aware_mysql_hash_comments_and_postgres_arrays_and_dollar_quotes() {
+        // MySQL # comment before WHERE must not swallow WHERE even with apostrophe inside comment.
+        let safe_mysql = "DELETE FROM users # don't touch others\nWHERE id = 1;";
+        assert!(lint_rules(safe_mysql, "mysql", true).is_empty());
+        // MySQL # commenting out WHERE must trigger NO_WHERE_MUTATION.
+        let unsafe_mysql = "DELETE FROM users # WHERE id = 1;";
+        assert!(lint_rules(unsafe_mysql, "mysql", true).contains(&"NO_WHERE_MUTATION"));
+
+        // Postgres ARRAY['a]b'] must not mis-lex [...] as bracket-quoted identifier.
+        let pg_arr = "SELECT ARRAY['a]b'] FROM t; DELETE FROM users;";
+        assert!(lint_rules(pg_arr, "postgres", true).contains(&"NO_WHERE_MUTATION"));
+
+        // Postgres dollar-quoted string containing semicolon & DROP TABLE must not trigger DESTRUCTIVE_DDL.
+        let pg_dollar = "SELECT $$; DROP TABLE x$$; SELECT $tag$; DROP TABLE y;$tag$;";
+        let rules = lint_rules(pg_dollar, "postgres", true);
+        assert!(!rules.contains(&"DESTRUCTIVE_DDL"), "got: {rules:?}");
+    }
+
+    #[test]
+    fn select_star_and_function_on_column_accuracy() {
+        // SELECT TOP N * and SELECT DISTINCT * must trigger SELECT_STAR.
+        assert!(lint_rules("SELECT TOP 10 * FROM dbo.orders;", "mssql", true).contains(&"SELECT_STAR"));
+        assert!(lint_rules("SELECT DISTINCT * FROM users;", "postgres", true).contains(&"SELECT_STAR"));
+        // Arithmetic multiplication must NOT trigger SELECT_STAR.
+        assert!(!lint_rules("SELECT price * qty FROM orders;", "postgres", true).contains(&"SELECT_STAR"));
+
+        // CAST on constant literal must NOT false-positive on FUNCTION_ON_COLUMN.
+        let cast_const = "SELECT id FROM orders WHERE CAST('2026-01-01' AS DATE) < created_at;";
+        assert!(!lint_rules(cast_const, "postgres", true).contains(&"FUNCTION_ON_COLUMN"));
+        // CAST on actual column MUST trigger FUNCTION_ON_COLUMN.
+        let cast_col = "SELECT id FROM orders WHERE CAST(created_at AS DATE) = '2026-01-01';";
+        assert!(lint_rules(cast_col, "postgres", true).contains(&"FUNCTION_ON_COLUMN"));
+
+        // NOT IN, NOT LIKE, and RHS function calls MUST trigger FUNCTION_ON_COLUMN.
+        assert!(lint_rules("SELECT id FROM users WHERE LOWER(email) NOT IN ('a', 'b');", "postgres", true).contains(&"FUNCTION_ON_COLUMN"));
+        assert!(lint_rules("SELECT id FROM users WHERE LOWER(name) NOT LIKE 'test%';", "postgres", true).contains(&"FUNCTION_ON_COLUMN"));
+        assert!(lint_rules("SELECT id FROM users WHERE 'a' = LOWER(email);", "postgres", true).contains(&"FUNCTION_ON_COLUMN"));
     }
 }

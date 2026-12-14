@@ -2,7 +2,7 @@
   "id": "sql-lint",
   "name": "SQL 安全与性能审查 (SQL Lint)",
   "description": "离线静态审查 Oracle / PostgreSQL / MySQL / SQL Server / SQLite 的 SQL 安全性、索引性能隐患与建表规范，并生成审计报告",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "apiVersion": "0.1.0",
   "executable": "docklet-ext-sql-lint",
   "commands": [
